@@ -1,0 +1,296 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Master (Primary Database)
+  postgres-master:
+    image: postgres:16-alpine
+    container_name: basic-ts-postgres-master
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-basic_ts_template}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_REPLICATION_USER: replication
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD}
+    command:
+      - "postgres"
+      - "-c"
+      - "max_wal_senders=3"
+      - "-c"
+      - "max_replication_slots=3"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "wal_keep_size=1GB"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=1GB"
+    volumes:
+      - postgres_master_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init-master.sh:/docker-entrypoint-initdb.d/init-master.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - basic_internal
+
+  # PostgreSQL Slave (Read-Only Replica)
+  postgres-slave:
+    image: postgres:16-alpine
+    container_name: basic-ts-postgres-slave
+    restart: unless-stopped
+    ports:
+      - "5433:5433"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-basic_ts_template}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_REPLICATION_USER: replication
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD}
+      POSTGRES_MASTER_SERVICE: postgres-master
+      POSTGRES_PORT: 5433
+    command:
+      - "bash"
+      - "-c"
+      - |
+        if [ ! -s /var/lib/postgresql/data/PG_VERSION ]; then
+          echo "*:*:*:replication:${POSTGRES_REPLICATION_PASSWORD}" > /tmp/.pgpass
+          chmod 0600 /tmp/.pgpass
+          pg_basebackup -h postgres-master -D /var/lib/postgresql/data -U replication -v -P -W
+          rm /tmp/.pgpass
+          echo "standby_mode = 'on'" >> /var/lib/postgresql/data/recovery.conf
+        fi
+        exec postgres -c port=5433 -c hot_standby=on
+    depends_on:
+      postgres-master:
+        condition: service_healthy
+    volumes:
+      - postgres_slave_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p 5433"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - basic_internal
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: basic-ts-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command:
+      - "redis-server"
+      - "--requirepass"
+      - "${REDIS_PASSWORD}"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory"
+      - "256mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - basic_internal
+
+  # API Server 1
+  api-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: basic-ts-api-1
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      DB_HOST: postgres-master
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-basic_ts_template}
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      MAIL_HOST: ${MAIL_HOST}
+      MAIL_PORT: ${MAIL_PORT}
+      MAIL_USERNAME: ${MAIL_USERNAME}
+      MAIL_PASSWORD: ${MAIL_PASSWORD}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME}
+      MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS}
+      INSTANCE_ID: api-1
+    depends_on:
+      postgres-master:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "3001"
+    volumes:
+      - logs_data:/app/logs
+      - uploads_data:/app/uploads
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "sh",
+          "-c",
+          "node -e \"require('http').get('http://127.0.0.1:3001/api/v1/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))\""
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - basic_internal
+
+  # API Server 2
+  api-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: basic-ts-api-2
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3002
+      DB_HOST: postgres-master
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-basic_ts_template}
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      MAIL_HOST: ${MAIL_HOST}
+      MAIL_PORT: ${MAIL_PORT}
+      MAIL_USERNAME: ${MAIL_USERNAME}
+      MAIL_PASSWORD: ${MAIL_PASSWORD}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME}
+      MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS}
+      INSTANCE_ID: api-2
+    depends_on:
+      postgres-master:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "3002"
+    volumes:
+      - logs_data:/app/logs
+      - uploads_data:/app/uploads
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "sh",
+          "-c",
+          "node -e \"require('http').get('http://127.0.0.1:3002/api/v1/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))\""
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - basic_internal
+
+  # API Server 3
+  api-3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: basic-ts-api-3
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3003
+      DB_HOST: postgres-master
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-basic_ts_template}
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      MAIL_HOST: ${MAIL_HOST}
+      MAIL_PORT: ${MAIL_PORT}
+      MAIL_USERNAME: ${MAIL_USERNAME}
+      MAIL_PASSWORD: ${MAIL_PASSWORD}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME}
+      MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS}
+      INSTANCE_ID: api-3
+    depends_on:
+      postgres-master:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "3003"
+    volumes:
+      - logs_data:/app/logs
+      - uploads_data:/app/uploads
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "sh",
+          "-c",
+          "node -e \"require('http').get('http://127.0.0.1:3003/api/v1/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))\""
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - basic_internal
+
+  # Nginx Load Balancer
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: basic-ts-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+      - nginx_cache:/var/cache/nginx
+    depends_on:
+      - api-1
+      - api-2
+      - api-3
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    networks:
+      - basic_internal
+
+volumes:
+  postgres_master_data:
+  postgres_slave_data:
+  redis_data:
+  logs_data:
+  uploads_data:
+  nginx_cache:
+
+networks:
+  basic_internal:
+    driver: bridge
